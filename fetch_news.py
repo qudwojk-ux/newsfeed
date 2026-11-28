@@ -1,13 +1,25 @@
 #!/usr/bin/env python3
 """뉴스 후보 수집기 — GitHub Actions에서 매일 아침 실행.
 
-언론사 RSS + 구글뉴스 site: 검색 RSS + (선택) 네이버 뉴스 검색 API로
+언론사 RSS + 구글뉴스(주요뉴스·분야별·site: 검색) RSS + (선택) 네이버 뉴스 검색 API로
 '전날 08:00 KST 이후' 기사 제목·주소·입력시각만 모아 data/news.json에 쓴다.
 본문은 저장하지 않는다(제목·링크·시각·매체명 = 공개 메타데이터만).
 
+v2 — '최신·이슈·중요 기사 위주'
+- 사안(이슈) 단위로 묶고 점수를 매겨 issues 를 점수순으로 낸다.
+  점수 = 보도 매체 수(주요 매체 가중) + 최근 6시간 보도 + 구글 주요뉴스 노출 + [단독]
+         + 여신 관련 낱말 − 오래된 정도 − 연예 사생활
+- latest: 주요 매체의 가장 최근 기사 목록, sections: 지면별 상위 이슈
+- 쓸모없는 항목(사진·부고·인사·날씨특보·운세·스팸·일본어판 등)을 뺀다
+- 묶기 개선: 눈덩이처럼 커지던 묶음을 막고(대표 제목들과만 비교), 글자 2-gram 유사도를 더해
+  표현이 다른 같은 사안도 잡는다
+- 구글뉴스 우회 주소는 같은 제목의 원문 주소로 바꾸고, 네이버 키가 있으면
+  상위 이슈의 대표 기사만 네이버 검색으로 원문 주소를 찾는다(최대 RESOLVE_MAX건)
+- 네이버 제목이 '...'로 잘린 경우 cut 표시, 같은 기사의 온전한 제목이 있으면 바꾼다
+
 보안 원칙
 - 외부 라이브러리 없음(표준 라이브러리만) → 공급망 위험 없음
-- 공개 CORS 프록시를 쓰지 않는다(예전 앱과 달리 서버에서 직접 호출)
+- 공개 CORS 프록시를 쓰지 않는다(서버에서 직접 호출)
 - 네이버 키는 환경변수(GitHub Secrets)로만 받고 파일에 남기지 않는다
 - 저장소에는 공개 기사 메타데이터만 올린다. 개인·업무 관련 고유명사는 넣지 않는다.
 - 응답 크기 상한(5MB), http/https 주소만 허용, 제목 길이·제어문자 정리
@@ -23,14 +35,17 @@ import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
 KST = dt.timezone(dt.timedelta(hours=9))
-UA = "Mozilla/5.0 (compatible; personal-news-digest/1.0)"
+UA = "Mozilla/5.0 (compatible; personal-news-digest/2.0)"
 TIMEOUT = 15
 OUT = os.environ.get("NEWS_OUT", "data/news.json")
+RESOLVE_MAX = 120          # 네이버로 원문 주소를 찾아볼 상위 이슈 수(하루 한도 25,000건에 한참 못 미침)
 
-# ── 1) 언론사 직접 RSS (예전 '뉴브' 앱에서 쓰던 주소) ─────────────────
+# ── 1) 언론사 직접 RSS ─────────────────────────────────────────────
+#     헤럴드경제는 예전 주소(biz.heraldkorea.co.kr)가 틀려 빼고, 아래 site: 검색으로 받는다.
 RSS = [
     ("연합뉴스", "통신", "https://www.yna.co.kr/rss/news.xml"),
     ("뉴시스", "통신", "https://newsis.com/RSS/realnews.xml"),
@@ -47,7 +62,6 @@ RSS = [
     ("매일경제", "경제", "https://www.mk.co.kr/rss/30000001/"),
     ("이데일리", "경제", "https://www.edaily.co.kr/rss/rss.xml"),
     ("머니투데이", "경제", "https://www.mt.co.kr/rss/news.xml"),
-    ("헤럴드경제", "경제", "https://biz.heraldkorea.co.kr/rss/allArticle.xml"),
     ("아시아경제", "경제", "https://www.asiae.co.kr/rss/latest.xml"),
     ("전자신문", "IT", "https://rss.etnews.com/Section901.xml"),
     ("지디넷코리아", "IT", "https://feeds.feedburner.com/zdkorea"),
@@ -70,12 +84,29 @@ SITES = [
     ("아주경제", "ajunews.com"), ("이투데이", "etoday.co.kr"), ("조선비즈", "biz.chosun.com"),
     ("뉴스핌", "newspim.com"), ("연합뉴스", "yna.co.kr"), ("뉴스1", "news1.kr"),
     ("뉴시스", "newsis.com"), ("SBS Biz", "biz.sbs.co.kr"), ("노컷뉴스", "nocutnews.co.kr"),
-    ("JTBC", "news.jtbc.co.kr"), ("대한금융신문", "kbanker.co.kr"), ("한국금융신문", "fntimes.com"),
+    ("JTBC", "news.jtbc.co.kr"), ("KBS", "news.kbs.co.kr"), ("SBS", "news.sbs.co.kr"),
+    ("YTN", "ytn.co.kr"), ("MBC", "imnews.imbc.com"),
+    ("대한금융신문", "kbanker.co.kr"), ("한국금융신문", "fntimes.com"),
+    ("전자신문", "etnews.com"), ("지디넷코리아", "zdnet.co.kr"), ("디지털데일리", "ddaily.co.kr"),
+    ("아이뉴스24", "inews24.com"), ("아이티조선", "it.chosun.com"),
+    ("스포츠조선", "sports.chosun.com"), ("스포츠서울", "sportsseoul.com"),
+    ("일간스포츠", "isplus.com"), ("OSEN", "osen.co.kr"), ("스타뉴스", "starnewskorea.com"),
     ("매일신문", "imaeil.com"), ("영남일보", "yeongnam.com"), ("대구일보", "idaegu.com"),
     ("경북일보", "kyongbuk.co.kr"), ("대구신문", "idaegu.co.kr"), ("경북매일", "kbmaeil.com"),
 ]
 
-# ── 3) 이슈 키워드 검색(구글뉴스 + 네이버 공통) ──
+# ── 3) 구글뉴스 '주요 뉴스'·분야별 헤드라인 — 편집 순위가 반영된 '지금 중요한 기사' 신호 ──
+HOT = [
+    ("주요", "https://news.google.com/rss?hl=ko&gl=KR&ceid=KR:ko"),
+    ("국내", "https://news.google.com/rss/headlines/section/topic/NATION?hl=ko&gl=KR&ceid=KR:ko"),
+    ("경제", "https://news.google.com/rss/headlines/section/topic/BUSINESS?hl=ko&gl=KR&ceid=KR:ko"),
+    ("국제", "https://news.google.com/rss/headlines/section/topic/WORLD?hl=ko&gl=KR&ceid=KR:ko"),
+    ("IT", "https://news.google.com/rss/headlines/section/topic/TECHNOLOGY?hl=ko&gl=KR&ceid=KR:ko"),
+    ("연예", "https://news.google.com/rss/headlines/section/topic/ENTERTAINMENT?hl=ko&gl=KR&ceid=KR:ko"),
+    ("스포츠", "https://news.google.com/rss/headlines/section/topic/SPORTS?hl=ko&gl=KR&ceid=KR:ko"),
+]
+
+# ── 4) 이슈 키워드 검색(구글뉴스 + 네이버 공통) ──
 #     일반 경제·지역·사건 낱말만 쓴다(특정 회사·기관 이름은 넣지 않는다).
 QUERIES = [
     ("신용", "기업회생 OR 법정관리 OR 워크아웃"),
@@ -88,7 +119,6 @@ QUERIES = [
     ("지역", "포항 철강 OR 구미 산단 OR 대구 자동차부품"),
     ("지역", "대구 아파트 OR 대구 미분양 OR 대구 건설사"),
     ("트렌드", "품절 대란 OR 오픈런 OR 팝업스토어 방문객"),
-    ("트렌드", "유행 OR 밈 OR 챌린지 조회수"),
     ("연예", "박스오피스 OR 시청률 OR 차트 1위"),
     ("스포츠", "경기 결과 OR 연승 OR 우승 프로"),
 ]
@@ -97,7 +127,37 @@ NAVER_ID = os.environ.get("NAVER_CLIENT_ID", "").strip()
 NAVER_SECRET = os.environ.get("NAVER_CLIENT_SECRET", "").strip()
 
 MAX_BYTES = 5 * 1024 * 1024   # 응답 하나당 5MB 상한(비정상 대용량 응답 방어)
-CTRL_RE = re.compile(r"[\x00-\x1f\x7f\u200b-\u200f\u2028-\u202e\u2060-\u2064\ufeff]")
+CTRL_RE = re.compile(r"[\x00-\x1f\x7f​-‏ -‮⁠-⁤﻿]")
+
+# ── 매체 등급(점수 가중치) ──
+MAJOR = {"연합뉴스", "뉴시스", "뉴스1", "KBS", "MBC", "SBS", "YTN", "JTBC",
+         "조선일보", "중앙일보", "동아일보", "한겨레", "경향신문", "한국일보", "서울신문",
+         "국민일보", "세계일보", "문화일보", "매일경제", "한국경제", "서울경제", "머니투데이",
+         "파이낸셜뉴스", "아시아경제", "헤럴드경제", "이데일리", "아주경제", "이투데이",
+         "조선비즈", "Chosunbiz", "뉴스핌", "SBS Biz", "노컷뉴스", "전자신문"}
+SPECIAL = {"지디넷코리아", "디지털데일리", "블로터", "테크M", "아이뉴스24", "아이티조선",
+           "스포츠조선", "스포츠서울", "스포츠동아", "스포츠경향", "일간스포츠", "OSEN",
+           "스타뉴스", "스포츠투데이", "대한금융신문", "한국금융신문",
+           "매일신문", "영남일보", "대구일보", "경북일보", "대구신문", "경북매일"}
+
+# ── 거르기·점수 낱말 ──
+JUNK_RE = re.compile(
+    r"\[(사진|포토|포토뉴스|화보|부고|인사|표|알림|게시판|동정|운세|오늘의 운세|날씨|내일날씨|오늘날씨|"
+    r"내주날씨|모닝와이드|이 시각 헤드라인|헤드라인|영상|쇼츠|카드뉴스|그래픽|뉴스 ?브리핑|"
+    r"오늘의 국회일정|국회일정|정부 주요 일정|증시일정|전국 주요 신문 톱뉴스)[^\]]*\]"
+    r"|별세|모친상|부친상|빙모상|빙부상|장인상|장모상|본인상|오늘의 운세|띠별 운세|별자리 운세"
+    r"|(강풍|한파|풍랑|대설|건조|호우|폭염|미세먼지|초미세먼지)(주의보|경보)"
+    r"|영하 ?\d+도까지|곳곳 비|곳곳 눈|비·눈|눈·비|세계의 날씨|외국환율고시표|검색결과가 없습니다|다시보기|이 시각 헤드라인"
+    r"|텔레\s*@|@[A-Za-z0-9_]{4,}|(대출|주식|코인)\s*(디비|DB)|급전|신불자")
+KANA_RE = re.compile(r"[぀-ヿ]")          # 일본어판 제목
+HANGUL_RE = re.compile(r"[가-힣]")
+FOREIGN_PATH_RE = re.compile(r"/(jp|en|cn|english|japanese|chinese)(/|-)", re.I)
+GOSSIP_RE = re.compile(r"열애|결혼|이혼|재혼|프러포즈|임신|출산|♥|핫피플|Oh!쎈|근황|SNS|인스타|"
+                       r"파경|불화|화보|D라인|품절녀|품절남|웨딩")
+CREDIT_RE = re.compile(r"금리|대출|연체|부실|충당금|PF|미분양|경매|회생|법정관리|워크아웃|부도|"
+                       r"체불|폐업|신용등급|등급 하향|강등|구조조정|감원|환율|관세|수출|코스피|"
+                       r"반도체|철강|석유화학|이차전지|2차전지|조선|건설사|대구|경북|포항|구미")
+EXCL_RE = re.compile(r"^\s*\[단독\]|\(단독\)|\[단독\]")
 
 
 def http_get(url, headers=None):
@@ -112,6 +172,16 @@ def http_get(url, headers=None):
 def safe_url(u):
     u = CTRL_RE.sub("", u or "").strip()
     return u if len(u) <= 2000 and re.match(r"^https?://[^\s\"'<>]+$", u, re.I) else ""
+
+
+def strip_tracking(u):
+    # utm_* 등 추적 파라미터 제거(같은 기사 판별·저장 용량)
+    p = urllib.parse.urlparse(u)
+    if not p.query:
+        return u
+    q = [(k, v) for k, v in urllib.parse.parse_qsl(p.query, keep_blank_values=True)
+         if not k.lower().startswith(("utm_", "outurl", "fbclid", "gclid"))]
+    return urllib.parse.urlunparse(p._replace(query=urllib.parse.urlencode(q)))
 
 
 def safe_text(s, n=200):
@@ -158,13 +228,17 @@ def strip_outlet_suffix(title, outlet):
     return t or title
 
 
-def parse_rss(xml_bytes, outlet, kind, via, query=None):
+def is_cut(t):
+    return t.endswith("...") or t.endswith("…") or t.endswith("..")
+
+
+def parse_rss(xml_bytes, outlet, kind, via, hot=None):
     items = []
     try:
         root = ET.fromstring(xml_bytes)
     except ET.ParseError:
         return items
-    for it in root.iter("item"):
+    for rank, it in enumerate(root.iter("item")):
         title = clean(it.findtext("title"))
         link = safe_url(it.findtext("link"))
         pub = parse_date(it.findtext("pubDate") or it.findtext("{http://purl.org/dc/elements/1.1/}date"))
@@ -174,12 +248,16 @@ def parse_rss(xml_bytes, outlet, kind, via, query=None):
             o = safe_text(src_el.text, 30)
         if not title or not link:
             continue
-        items.append({
+        row = {
             "t": strip_outlet_suffix(title, o) if via == "gnews" else title,
-            "u": link, "o": o, "k": kind,
+            "u": strip_tracking(link), "o": o, "k": kind,
             "at": pub.strftime("%Y-%m-%d %H:%M") if pub else "",
             "via": via,
-        })
+        }
+        if hot:
+            row["hot"] = hot            # 구글 주요뉴스·분야별 헤드라인에 오른 순위(1부터)
+            row["hr"] = rank + 1
+        items.append(row)
     return items
 
 
@@ -199,10 +277,18 @@ def fetch_site(entry):
         return [], f"{outlet} 구글뉴스: {type(e).__name__}"
 
 
+def fetch_hot(entry):
+    kind, url = entry
+    try:
+        return parse_rss(http_get(url), "", kind, "gnews", hot=kind), None
+    except Exception as e:  # noqa: BLE001
+        return [], f"구글 주요뉴스({kind}): {type(e).__name__}"
+
+
 def fetch_query_g(entry):
     kind, q = entry
     try:
-        return parse_rss(http_get(gnews_url(q)), "", kind, "gnews", q), None
+        return parse_rss(http_get(gnews_url(q)), "", kind, "gnews"), None
     except Exception as e:  # noqa: BLE001
         return [], f"구글뉴스 키워드: {type(e).__name__}"
 
@@ -212,95 +298,415 @@ DOMAIN_OUTLET = {d: o for o, d in SITES}
 
 def outlet_from_url(u):
     host = urllib.parse.urlparse(u).netloc.lower()
-    for d, o in DOMAIN_OUTLET.items():
-        if host == d or host.endswith("." + d):
-            return o
-    return host.removeprefix("www.") or "네이버뉴스"
+    best = ""
+    for d, o in DOMAIN_OUTLET.items():           # 가장 긴 도메인 우선(biz.chosun.com > chosun.com)
+        if (host == d or host.endswith("." + d)) and len(d) > len(best):
+            best = d
+    return DOMAIN_OUTLET[best] if best else (host.removeprefix("www.") or "네이버뉴스")
 
 
-def fetch_query_naver(entry):
-    kind, q = entry
-    q = q.replace(" OR ", " | ")   # 네이버는 | 를 OR로 쓴다
+def naver_search(q, display=50):
     url = ("https://openapi.naver.com/v1/search/news.json?query=" + urllib.parse.quote(q)
-           + "&display=50&sort=date")
-    try:
-        data = json.loads(http_get(url, {"X-Naver-Client-Id": NAVER_ID,
-                                         "X-Naver-Client-Secret": NAVER_SECRET}))
-    except Exception as e:  # noqa: BLE001
-        return [], f"네이버 키워드: {type(e).__name__}"
+           + f"&display={display}&sort=date")
+    data = json.loads(http_get(url, {"X-Naver-Client-Id": NAVER_ID,
+                                     "X-Naver-Client-Secret": NAVER_SECRET}))
     out = []
     for it in data.get("items", []):
         u = safe_url(it.get("originallink")) or safe_url(it.get("link"))
         pub = parse_date(it.get("pubDate"))
         t = clean(it.get("title"))
         if t and u:
-            out.append({"t": t, "u": u, "o": outlet_from_url(u), "k": kind,
-                        "at": pub.strftime("%Y-%m-%d %H:%M") if pub else "",
-                        "via": "naver"})
-    return out, None
+            u = strip_tracking(u)
+            out.append({"t": t, "u": u, "o": outlet_from_url(u),
+                        "at": pub.strftime("%Y-%m-%d %H:%M") if pub else "", "via": "naver"})
+    return out
 
+
+def fetch_query_naver(entry):
+    kind, q = entry
+    try:
+        rows = naver_search(q.replace(" OR ", " | "))   # 네이버는 | 를 OR로 쓴다
+    except Exception as e:  # noqa: BLE001
+        return [], f"네이버 키워드: {type(e).__name__}"
+    for r in rows:
+        r["k"] = kind
+    return rows, None
+
+
+# ── 정리·묶기·점수 ────────────────────────────────────────────────
 
 def norm_url(u):
     p = urllib.parse.urlparse(u)
     host = p.netloc.lower().removeprefix("www.").removeprefix("m.").removeprefix("mobile.")
-    return host + p.path.rstrip("/") + ("?" + p.query if "idxno" in p.query or "num=" in p.query
-                                        or "newsId" in p.query or "articleId" in p.query
-                                        or "news_id" in p.query or "key=" in p.query else "")
+    keep = [kv for kv in p.query.split("&")
+            if re.match(r"(idxno|num|newsId|articleId|news_id|key|no|aid|ud|seq)=", kv)]
+    return host + p.path.rstrip("/") + ("?" + "&".join(keep) if keep else "")
+
+
+BRACKET_RE = re.compile(r"^\s*(\[[^\]]{1,15}\]\s*)+")
 
 
 def title_key(t):
-    return re.sub(r"[^가-힣A-Za-z0-9]", "", re.sub(r"^\[[^\]]{1,12}\]\s*", "", t))[:18]
+    t = BRACKET_RE.sub("", t)
+    t = re.sub(r"(\.{2,}|…)$", "", t)
+    return re.sub(r"[^가-힣A-Za-z0-9]", "", t)[:18]
+
+
+def is_junk(it):
+    t, u = it["t"], it["u"]
+    if JUNK_RE.search(t) or KANA_RE.search(t) or not HANGUL_RE.search(t):
+        return True
+    if FOREIGN_PATH_RE.search(urllib.parse.urlparse(u).path):
+        return True
+    return False
 
 
 def dedup(items):
-    seen_u, seen_t, out = set(), set(), []
-    # 직접 RSS·네이버(원문 주소)를 구글뉴스(우회 주소)보다 먼저 남긴다
+    """같은 주소·같은 매체+제목은 하나로. 원문 주소(RSS·네이버)를 우회 주소(구글)보다 남기고,
+    잘린 제목은 같은 기사의 온전한 제목으로 바꾸며, 구글 '주요뉴스' 표시는 살려 둔다."""
     pri = {"rss": 0, "naver": 1, "gnews": 2}
-    for it in sorted(items, key=lambda x: (pri.get(x["via"], 3), x["at"] or "0"), reverse=False):
+    by_u, by_t, out = {}, {}, []
+    for it in sorted(items, key=lambda x: (pri.get(x["via"], 3), x.get("hot") is None)):
         nu, tk = norm_url(it["u"]), (it["o"], title_key(it["t"]))
-        if nu in seen_u or tk in seen_t:
+        loose = title_key(it["t"])
+        prev = by_u.get(nu) or by_t.get(tk) or (by_t.get(("*", loose)) if it["via"] == "gnews" else None)
+        if prev is not None:
+            if is_cut(prev["t"]) and not is_cut(it["t"]) and title_key(prev["t"])[:12] == loose[:12]:
+                prev["t"] = it["t"]
+            if it.get("hot") and (not prev.get("hot") or it["hr"] < prev.get("hr", 99)):
+                prev["hot"], prev["hr"] = it["hot"], it["hr"]
+            if prev["o"] in ("", "네이버뉴스") and it["o"]:
+                prev["o"] = it["o"]
             continue
-        seen_u.add(nu)
-        seen_t.add(tk)
+        it = dict(it)
+        if is_cut(it["t"]):
+            it["cut"] = 1
+        by_u[nu] = it
+        by_t[tk] = it
+        if it["via"] != "gnews":
+            by_t.setdefault(("*", loose), it)      # 구글 우회 주소 기사를 원문 기사로 흡수
         out.append(it)
     return out
 
 
-STOP = set("단독 종합 속보 속보] 포토 오늘 내일 어제 올해 내년 이번 지난 위해 대한 관련 등 및 것 수 '".split())
-TOKEN_RE = re.compile(r"[가-힣A-Za-z0-9]{2,}")
+STOP = set("""단독 종합 속보 포토 사진 오늘 내일 어제 올해 내년 이번 지난 위해 대한 관련 등 및 것 수
+정부 국내 한국 시장 업계 기업 가능성 전망 우려 논란 확대 추진 최대 최고 역대 만에 이후 이상 이하
+가운데 속에 앞두고 통해 대해 따라 위한 사실상 결국 다시 하는 했다 한다 있다 없다 나선 나섰다 돌입 본격
+의혹 혐의 수사 경찰 검찰 종료 집행 강제수사 압수수색 압색 종합2보 종합보 1보 2보""".split())
+TOKEN_RE = re.compile(r"[가-힣A-Za-z0-9.%→]{2,}")
+JOSA_RE = re.compile(r"(으로서|으로써|에서는|에게서|이라는|라는|에서|에게|으로|부터|까지|조차|마저|"
+                     r"처럼|보다|하고|이며|이고|은|는|이|가|을|를|에|의|도|로|과|와|만|서|란)$")
 
 
 def tokens(t):
+    t = BRACKET_RE.sub("", t)
     toks = set()
     for w in TOKEN_RE.findall(t):
-        w = re.sub(r"(은|는|이|가|을|를|에|의|도|로|과|와|서|만|까지|부터|에서|으로)$", "", w)
+        w = w.strip(".")
+        if not re.fullmatch(r"[0-9.%→]+", w):
+            w = JOSA_RE.sub("", w)
         if len(w) >= 2 and w not in STOP:
             toks.add(w)
     return toks
 
 
+def bigrams(t):
+    s = re.sub(r"[^가-힣A-Za-z0-9]", "", BRACKET_RE.sub("", t))
+    return {s[i:i + 2] for i in range(len(s) - 1)}
+
+
+def similar(a_tok, a_bg, b_tok, b_bg, rare=frozenset()):
+    inter_set = a_tok & b_tok
+    inter = len(inter_set)
+    m = max(1, min(len(a_tok), len(b_tok)))
+    if inter >= 3 and inter / m >= 0.34:
+        return True
+    if inter >= 2 and inter / m >= 0.6:
+        return True
+    dice = 2 * len(a_bg & b_bg) / (len(a_bg) + len(b_bg)) if a_bg and b_bg else 0
+    if dice >= 0.5 or (dice >= 0.38 and inter >= 2):
+        return True
+    # 드문 낱말(전체 제목 중 몇 건에만 나오는 3글자 이상 낱말)을 함께 쓰면 표현이 달라도 같은 사안으로 본다
+    if inter >= 2 and inter_set & rare:
+        return True
+    return False
+
+
+def merge_groups(groups, toks):
+    """2차 묶기: 묶음마다 '핵심 낱말'(구성 기사 40% 이상에 나오는 낱말)을 뽑아,
+    핵심 낱말이 2개 이상·30% 이상 겹치는 묶음끼리 합친다(같은 행사·사건의 다른 제목들)."""
+    cores = []
+    for g in groups:
+        cnt = defaultdict(int)
+        for i in g["idx"]:
+            for w in toks[i]:
+                cnt[w] += 1
+        need = max(1, int(0.4 * len(g["idx"]) + 0.5)) if len(g["idx"]) > 2 else 1
+        cores.append({w for w, n in cnt.items() if n >= need})
+    parent = list(range(len(groups)))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    index = defaultdict(list)
+    for gid, c in enumerate(cores):
+        for w in c:
+            index[w].append(gid)
+    for gid, c in enumerate(cores):
+        if len(groups[gid]["idx"]) < 2:
+            continue                              # 한 건짜리끼리는 1차 기준으로 충분
+        seen = set()
+        for w in c:
+            for h in index[w]:
+                if h <= gid or h in seen:
+                    continue
+                seen.add(h)
+                if len(groups[h]["idx"]) < 2:
+                    continue
+                inter = len(c & cores[h])
+                if inter >= 2 and inter / max(1, min(len(c), len(cores[h]))) >= 0.3:
+                    parent[find(h)] = find(gid)
+    merged = {}
+    for gid, g in enumerate(groups):
+        r = find(gid)
+        if r not in merged:
+            merged[r] = {"sig": g["sig"], "idx": []}
+        merged[r]["idx"] += g["idx"]
+    out = list(merged.values())
+    for g in out:
+        g["idx"].sort()
+    return out
+
+
 def cluster(items):
-    """제목 낱말이 3개 이상 겹치거나 겹침 비율 0.5 이상이면 같은 사안으로 묶는다."""
-    groups = []  # [token_set, [idx...]]
+    """대표 제목(묶음의 앞 3건)과만 비교해 묶는다 — 묶음이 눈덩이처럼 커지지 않게."""
+    groups = []                     # [{"sig": [(tok,bg)...], "idx": [...]}]
+    index = defaultdict(set)        # 낱말 → 묶음 번호
+    toks = [tokens(it["t"]) for it in items]
+    df = defaultdict(int)
+    for tk in toks:
+        for w in tk:
+            df[w] += 1
+    rare = frozenset(w for w, n in df.items()
+                     if 2 <= n <= 8 and len(w) >= 3 and not re.search(r"[0-9]", w))
     for i, it in enumerate(items):
-        tk = tokens(it["t"])
+        tk, bg = toks[i], bigrams(it["t"])
+        cand = set()
+        for w in tk:
+            cand |= index.get(w, set())
         best = None
-        for g in groups:
-            inter = len(tk & g[0])
-            if inter >= 3 or (tk and inter / max(1, min(len(tk), len(g[0]))) >= 0.5 and inter >= 2):
-                best = g
+        for gid in sorted(cand):
+            if any(similar(tk, bg, st, sb, rare) for st, sb in groups[gid]["sig"]):
+                best = gid
                 break
-        if best:
-            best[1].append(i)
-            best[0] |= tk
-        else:
-            groups.append([set(tk), [i]])
-    for gid, (_, idxs) in enumerate(groups):
-        outlets = {items[i]["o"] for i in idxs}
-        for i in idxs:
+        if best is None:
+            best = len(groups)
+            groups.append({"sig": [], "idx": []})
+        g = groups[best]
+        g["idx"].append(i)
+        if len(g["sig"]) < 3:
+            g["sig"].append((tk, bg))
+            for w in tk:
+                index[w].add(best)
+    groups = merge_groups(groups, toks)
+    for gid, g in enumerate(groups):
+        outlets = {items[i]["o"] for i in g["idx"]}
+        for i in g["idx"]:
             items[i]["c"] = gid
             items[i]["n"] = len(outlets)   # 보도 매체 수(이슈성)
-    return items
+    return items, groups
+
+
+SEC_URL = [("스포츠", r"/sports?/|sports\.|/baseball/|/football/|/golf/"),
+           ("연예", r"/entertain|/enter|/star/|/culture/movie|/broadcast/|/music/"),
+           ("부동산", r"/realestate|/estate|/land/|/building/"),
+           ("국제", r"/international|/world/|/inter/|/global"),
+           ("IT·테크", r"/it/|/tech|/science|/it-science"),
+           ("금융", r"/finance|/stock|/money|/market"),
+           ]
+SEC_KW = [
+    ("스포츠", r"야구|축구|농구|배구|골프|KBO|MLB|K리그|EPL|프로농구|프로배구|월드컵|올림픽|감독|선수|"
+              r"홈런|타율|골 |데뷔골|우승|연승|연패|e스포츠|LCK|롤드컵|KPGA|KLPGA|LPGA|PGA|FA "),
+    ("연예", r"박스오피스|시청률|관객|드라마|영화|배우|가수|아이돌|컴백|앨범|차트|콘서트|투어|넷플릭스|"
+            r"예능|OTT|빌보드|K팝|케이팝|팬미팅|시상식|엔터"),
+    ("부동산", r"아파트|집값|전셋값|전세|월세|분양|청약|미분양|재건축|재개발|PF|건설사|부동산|토지거래|"
+              r"토허|공시가|임대|데이터센터 부지|착공"),
+    ("금융", r"금융|코스피|코스닥|증시|주가|증권|은행|대출|금리|환율|금융위|금감원|보험|연금|가상자산|"
+            r"비트코인|코인|채권|국채|ETF|자사주|공매도|상장|IPO|신용카드|카드사|저축은행|연체"),
+    ("국제", r"美|미국|중국|中|日|일본|러시아|우크라|이스라엘|이란|트럼프|EU|유럽|현지시간|뉴욕증시|"
+            r"백악관|시진핑|푸틴|대만|북한|김정은|유엔|NATO|OPEC|佛|프랑스|英|영국|獨|독일|인도|베트남|S&P|무디스|피치"),
+    ("IT·테크", r"AI|인공지능|엔비디아|오픈AI|챗GPT|구글|애플|메타|MS|마이크로소프트|클라우드|해킹|"
+               r"개인정보|유출|통신사|5G|6G|게임|로봇|우주|위성|반도체 공정|HBM|플랫폼|카카오|네이버|"
+               r"갤럭시|아이폰|빅테크|데이터센터"),
+    ("기업", r"실적|영업이익|영업손실|매출|수주|삼성|SK|현대차|기아|LG|롯데|한화|HD현대|포스코|"
+            r"조선|배터리|이차전지|철강|석유화학|유통|노조|파업|인수|합병|M&A|회장|그룹|CEO|"
+            r"신용등급|강등|반도체"),
+    ("사회", r"경찰|검찰|공소청|중수청|특검|법원|대법원|선고|구형|기소|구속|영장|사고|화재|사망|"
+            r"교육|수능|학교|대입|의대|병원|의료|노동|산재|복지|인구|출생|저출생"),
+    ("경제", r"수출|수입|물가|성장률|GDP|재정|예산|세제|세금|관세|통상|고용|취업|실업|에너지|전력|"
+            r"유가|부총리|재경부|산업부|한은|기준금리|경기"),
+]
+SEC_KW = [(s, re.compile(p)) for s, p in SEC_KW]
+SEC_URL = [(s, re.compile(p, re.I)) for s, p in SEC_URL]
+KIND_SEC = {"스포츠": "스포츠", "연예": "연예", "IT": "IT·테크", "국제": "국제", "경제": "경제"}
+
+
+POLITICS_RE = re.compile(r"여야|국민의힘|국힘|민주당|조국혁신당|개혁신당|원내대표|최고위|윤리심판원|징계|"
+                         r"의원|국회의장|본회의|법사위|상임위|청문|인사보고서|후보자|장관 후보|탄핵|"
+                         r"대통령실|청와대|비서관|국정원장|선관위|공천|총선|지방선거|전당대회|계파|친명|친청|"
+                         r"李대통령|이 대통령|대통령 \"|與|野")
+ECON_HINT = re.compile(r"금리|대출|환율|코스피|증시|주가|수출|관세|예산|세제|세금|재정|부동산|집값|"
+                       r"아파트|AI|반도체|기업|산업|투자|자본시장|데이터센터")
+INCIDENT_RE = re.compile(r"화재|불길|추락|숨져|숨진|사망|부상|실종|살해|흉기|폭행|성폭행|"
+                         r"구속|영장|검거|체포|사기|마약|압수수색|압색|수사|기소|재판|선고|구형|혐의")
+
+
+def guess_section(it):
+    """지면 추정(참고용). 정치 기사는 '정치'로 둔다(판에 정치 지면은 없다)."""
+    if it.get("hot") in ("스포츠", "연예", "국제", "IT", "경제"):
+        return KIND_SEC[it["hot"]]
+    if it.get("k") in ("스포츠", "연예"):
+        return it["k"]
+    t = it["t"]
+    pu = urllib.parse.urlparse(it["u"])
+    path = pu.netloc + pu.path
+    for s, rx in SEC_URL[:2]:                      # 스포츠·연예는 주소로 먼저
+        if rx.search(path):
+            return s
+    if (re.search(r"/politic", path) or POLITICS_RE.search(t)) and not ECON_HINT.search(t):
+        return "정치"
+    if INCIDENT_RE.search(t) and not SEC_KW[3][1].search(t):
+        return "사회"
+    for s, rx in SEC_URL[2:]:
+        if rx.search(path):
+            return s
+    for s, rx in SEC_KW:
+        if rx.search(t):
+            return s
+    return "사회"
+
+
+def tier(o):
+    return 1.0 if o in MAJOR else 0.7 if o in SPECIAL else 0.35
+
+
+def score_issues(items, groups, now):
+    issues = []
+    for gid, g in enumerate(groups):
+        mem = [items[i] for i in g["idx"]]
+        outlets = {}
+        for m in mem:
+            outlets[m["o"]] = max(outlets.get(m["o"], 0), tier(m["o"]))
+        w = sum(sorted(outlets.values(), reverse=True)[:15])          # 매체 가중 합(상한 15곳)
+        ats = sorted(m["at"] for m in mem)
+        last = dt.datetime.strptime(ats[-1], "%Y-%m-%d %H:%M").replace(tzinfo=KST)
+        age_h = max(0.0, (now - last).total_seconds() / 3600)
+        recent = len({m["o"] for m in mem
+                      if (now - dt.datetime.strptime(m["at"], "%Y-%m-%d %H:%M").replace(tzinfo=KST))
+                      .total_seconds() <= 6 * 3600})
+        hot_ranks = [m["hr"] for m in mem if m.get("hot")]
+        hot = (12 - min(min(hot_ranks), 10)) * 0.6 if hot_ranks else 0       # 주요뉴스 상위일수록 가산
+        hot += 1.5 * min(len({m["hot"] for m in mem if m.get("hot")}), 3)   # 여러 분야 헤드라인에 오르면 가산
+        excl = 3 if any(EXCL_RE.search(m["t"]) for m in mem) else 0
+        titles = " ".join(m["t"] for m in mem[:5])
+        credit = 2 if CREDIT_RE.search(titles) else 0
+        gossip = 3 if GOSSIP_RE.search(titles) else 0
+        s = 2.0 * w + 1.2 * recent + hot + excl + credit - gossip - 0.12 * max(0.0, age_h - 6)
+        if len(mem) == 1 and not hot_ranks and not excl:
+            s -= 1.5                                                     # 한 매체 한 건뿐인 기사는 덜 중요
+        # 대표 기사: 주요 매체·원문 주소·온전한 제목·최신·[단독]
+        rep = max(mem, key=lambda m: (tier(m["o"]), m["via"] != "gnews", not m.get("cut"),
+                                      bool(EXCL_RE.search(m["t"])), m["at"]))
+        sec_votes = defaultdict(float)
+        for m in mem:
+            sec_votes[m["sec"]] += tier(m["o"])
+        sec = max(sec_votes, key=sec_votes.get)
+        issues.append({
+            "c": gid, "s": round(s, 2), "n": len(outlets), "recent": recent,
+            "first": ats[0], "last": ats[-1], "sec": sec,
+            "t": rep["t"], "u": rep["u"], "o": rep["o"], "at": rep["at"],
+            "g": 1 if rep["via"] == "gnews" else 0,
+            **({"hot": min(hot_ranks)} if hot_ranks else {}),
+            **({"excl": 1} if excl else {}),
+            "outlets": sorted(outlets, key=lambda o: -outlets[o])[:12],
+            "more": [{"t": m["t"], "u": m["u"], "o": m["o"], "at": m["at"]}
+                     for m in sorted(mem, key=lambda m: (tier(m["o"]), m["via"] != "gnews", m["at"]),
+                                     reverse=True)
+                     if m is not rep][:4],
+        })
+    issues.sort(key=lambda x: (x["s"], x["last"]), reverse=True)   # 점수 같으면 최신 우선
+    return issues
+
+
+def resolve_with_naver(issues, limit):
+    """상위 이슈 대표 기사가 구글 우회 주소면 네이버 검색으로 같은 제목의 원문 주소를 찾는다."""
+    tried = 0
+    for iss in issues:
+        if tried >= limit:
+            break
+        if not iss.get("g"):
+            continue
+        tried += 1
+        try:
+            rows = naver_search(BRACKET_RE.sub("", iss["t"])[:40], 20)
+        except Exception:  # noqa: BLE001
+            continue
+        want = title_key(iss["t"])[:12]
+        for r in rows:
+            if title_key(r["t"])[:12] == want and (r["o"] == iss["o"] or not iss["o"]):
+                iss["u"], iss["g"] = r["u"], 0
+                break
+        time.sleep(0.1)
+
+
+def process(items, now, start):
+    kept = []
+    for it in items:
+        if not it["at"] or is_junk(it):
+            continue
+        t = dt.datetime.strptime(it["at"], "%Y-%m-%d %H:%M").replace(tzinfo=KST)
+        if start <= t <= now + dt.timedelta(minutes=10):
+            kept.append(it)
+    kept = dedup(kept)
+    kept.sort(key=lambda x: x["at"], reverse=True)          # 최신순
+    for it in kept:
+        it["sec"] = guess_section(it)
+    kept, groups = cluster(kept)
+    issues = score_issues(kept, groups, now)
+    return kept, issues
+
+
+def build_output(kept, issues, now, start, errors):
+    by_outlet = {}
+    for it in kept:
+        by_outlet[it["o"]] = by_outlet.get(it["o"], 0) + 1
+    score_of = {iss["c"]: iss["s"] for iss in issues}
+    for it in kept:
+        it["s"] = score_of.get(it["c"], 0)
+    top = [iss for iss in issues if iss["sec"] != "정치"][:80]
+    sections = {}
+    for sec in ("경제", "금융", "기업", "부동산", "사회", "국제", "IT·테크", "스포츠", "연예"):
+        sections[sec] = [iss["c"] for iss in issues if iss["sec"] == sec][:15]
+    latest = [{"t": it["t"], "u": it["u"], "o": it["o"], "at": it["at"], "sec": it["sec"],
+               "c": it["c"], "n": it["n"]}
+              for it in kept if it["o"] in MAJOR and it["sec"] != "정치"][:150]
+    keep_c = {c for v in sections.values() for c in v} | {iss["c"] for iss in top}
+    return {
+        "v": 2,
+        "generated": now.strftime("%Y-%m-%d %H:%M"),
+        "window": f"{start:%m/%d %H:%M} ~ {now:%m/%d %H:%M}",
+        "count": len(kept),
+        "naver": bool(NAVER_ID and NAVER_SECRET),
+        "outlets": dict(sorted(by_outlet.items(), key=lambda x: -x[1])),
+        "issues": top,                     # 점수순 상위 80개 사안(정치 제외)
+        "sections": sections,              # 지면별 상위 15개 사안 번호(c) — 지면 추정은 참고용
+        "section_issues": [iss for iss in issues if iss["c"] in keep_c and iss not in top],
+        "latest": latest,                  # 주요 매체 최신 기사 150건(정치 제외)
+        "errors": errors[:60],
+        "items": kept[:3000],              # 최신순 전체 후보
+    }
 
 
 def main():
@@ -309,8 +715,8 @@ def main():
     if now.hour >= 20:  # 저녁에 돌리면 당일 08시부터
         start = now.replace(hour=8, minute=0, second=0, microsecond=0)
 
-    jobs = [(fetch_rss, e) for e in RSS] + [(fetch_site, e) for e in SITES] \
-        + [(fetch_query_g, e) for e in QUERIES]
+    jobs = [(fetch_hot, e) for e in HOT] + [(fetch_rss, e) for e in RSS] \
+        + [(fetch_site, e) for e in SITES] + [(fetch_query_g, e) for e in QUERIES]
     if NAVER_ID and NAVER_SECRET:
         jobs += [(fetch_query_naver, e) for e in QUERIES]
 
@@ -326,44 +732,16 @@ def main():
             if err:
                 errors.append(err)
 
-    kept = []
-    for it in items:
-        if not it["at"]:
-            continue
-        t = dt.datetime.strptime(it["at"], "%Y-%m-%d %H:%M").replace(tzinfo=KST)
-        if start <= t <= now + dt.timedelta(minutes=10):
-            kept.append(it)
-    kept = dedup(kept)
-    kept.sort(key=lambda x: x["at"], reverse=True)
-    kept = cluster(kept)
+    kept, issues = process(items, now, start)
+    if NAVER_ID and NAVER_SECRET:
+        resolve_with_naver([i for i in issues if i["sec"] != "정치"], RESOLVE_MAX)
 
-    by_outlet = {}
-    for it in kept:
-        by_outlet[it["o"]] = by_outlet.get(it["o"], 0) + 1
-    top_issues = []
-    seen = set()
-    for it in sorted(kept, key=lambda x: -x["n"]):  # kept가 최신순이라 같은 매체 수면 최신이 앞
-        if it["c"] in seen or it["n"] < 3:
-            continue
-        seen.add(it["c"])
-        top_issues.append({"c": it["c"], "n": it["n"], "t": it["t"]})
-        if len(top_issues) >= 40:
-            break
-
-    out = {
-        "generated": now.strftime("%Y-%m-%d %H:%M"),
-        "window": f"{start:%m/%d %H:%M} ~ {now:%m/%d %H:%M}",
-        "count": len(kept),
-        "naver": bool(NAVER_ID and NAVER_SECRET),
-        "outlets": dict(sorted(by_outlet.items(), key=lambda x: -x[1])),
-        "issues": top_issues,          # 보도 매체 3곳 이상 사안, 매체 수 순
-        "errors": errors[:60],
-        "items": kept[:3000],
-    }
+    out = build_output(kept, issues, now, start, errors)
     os.makedirs(os.path.dirname(OUT) or ".", exist_ok=True)
     with open(OUT, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
-    print(f"{out['generated']} 기사 {out['count']}건 · 매체 {len(by_outlet)}곳 · 오류 {len(errors)}건")
+    print(f"{out['generated']} 기사 {out['count']}건 · 사안 {len(issues)}개 · "
+          f"매체 {len(out['outlets'])}곳 · 오류 {len(errors)}건")
     return 0
 
 

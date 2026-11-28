@@ -1,0 +1,56 @@
+name: newsfeed
+
+# 매일 06:45 · 07:10 KST에 두 번 모은다(GitHub 예약 실행은 10~20분 늦어질 수 있어 두 번).
+on:
+  schedule:
+    - cron: "45 21 * * *"   # 06:45 KST
+    - cron: "10 22 * * *"   # 07:10 KST
+  workflow_dispatch: {}      # GitHub 앱/웹에서 'Run workflow'로 수동 실행
+
+# 이 작업에만 쓰기 권한을 준다. 저장소 기본 권한(Settings)은 Read-only 그대로 둔다.
+permissions:
+  contents: write
+
+concurrency:
+  group: newsfeed
+  cancel-in-progress: true
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # 외부(서드파티) 액션을 하나도 쓰지 않는다 — git과 러너 기본 python3만 사용.
+      # Public 저장소이므로 내려받을 때는 토큰 없이 복제한다.
+      - name: Checkout (git only)
+        run: |
+          git clone --depth 1 "https://github.com/${GITHUB_REPOSITORY}.git" repo
+
+      - name: Collect
+        working-directory: repo
+        env:
+          NAVER_CLIENT_ID: ${{ secrets.NAVER_CLIENT_ID }}
+          NAVER_CLIENT_SECRET: ${{ secrets.NAVER_CLIENT_SECRET }}
+        run: python3 fetch_news.py
+
+      # 결과는 'feed' 브랜치에 커밋 1개로만 덮어쓴다(이력이 쌓이지 않게).
+      # 토큰은 마지막 push 순간에만 일회성 헤더로 전달하고 파일에 남기지 않는다.
+      - name: Publish to feed branch
+        working-directory: repo
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mv data/news.json /tmp/news.json
+          git config user.name "newsfeed-bot"
+          git config user.email "newsfeed-bot@users.noreply.github.com"
+          git checkout --orphan feed
+          git rm -rf --quiet .
+          mkdir -p data && mv /tmp/news.json data/news.json
+          git add data/news.json
+          git commit --quiet -m "news $(TZ=Asia/Seoul date '+%Y-%m-%d %H:%M')"
+          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::${AUTH}"
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH}" \
+          git push --force origin feed

@@ -127,7 +127,7 @@ NAVER_ID = os.environ.get("NAVER_CLIENT_ID", "").strip()
 NAVER_SECRET = os.environ.get("NAVER_CLIENT_SECRET", "").strip()
 
 MAX_BYTES = 5 * 1024 * 1024   # 응답 하나당 5MB 상한(비정상 대용량 응답 방어)
-CTRL_RE = re.compile(r"[\x00-\x1f\x7f​-‏ -‮⁠-⁤﻿]")
+CTRL_RE = re.compile(r"[\x00-\x1f\x7f\u200b-\u200f\u2028-\u202e\u2060-\u2064\ufeff]")
 
 # ── 매체 등급(점수 가중치) ──
 MAJOR = {"연합뉴스", "뉴시스", "뉴스1", "KBS", "MBC", "SBS", "YTN", "JTBC",
@@ -747,3 +747,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+

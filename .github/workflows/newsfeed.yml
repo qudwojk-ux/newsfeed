@@ -3,7 +3,7 @@ name: news
 on:
   schedule:
     - cron: "40 21 * * *"   # 06:40 KST
-    - cron: "5 22 * * *"    # 07:05 KST
+    - cron: "5 22 * * *"    # 07:05 KST (06:40 실패·지연 시 예비 실행)
   workflow_dispatch:
 
 permissions:
@@ -16,7 +16,7 @@ concurrency:
 jobs:
   fetch:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -24,13 +24,33 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: 예비 실행 여부 확인
+        id: guard
+        run: |
+          if [ "${{ github.event.schedule }}" = "5 22 * * *" ] && [ -f data/news.json ]; then
+            action=$(python -c '
+          import json, datetime as dt
+          KST = dt.timezone(dt.timedelta(hours=9))
+          d = json.load(open("data/news.json", encoding="utf-8"))
+          g = dt.datetime.strptime(d["generated"], "%Y-%m-%d %H:%M").replace(tzinfo=KST)
+          alerts = d.get("health", {}).get("alerts", [])
+          mins = (dt.datetime.now(KST) - g).total_seconds() / 60
+          print("skip" if (mins < 90 and not alerts) else "run")
+          ' 2>/dev/null || echo "run")
+            echo "action=$action" >> "$GITHUB_OUTPUT"
+          else
+            echo "action=run" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: 뉴스 수집
+        if: steps.guard.outputs.action != 'skip'
         env:
           NAVER_CLIENT_ID: ${{ secrets.NAVER_CLIENT_ID }}
           NAVER_CLIENT_SECRET: ${{ secrets.NAVER_CLIENT_SECRET }}
         run: python fetch_news.py
 
       - name: 결과 커밋
+        if: steps.guard.outputs.action != 'skip'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898+github-actions[bot]@users.noreply.github.com"
@@ -42,3 +62,7 @@ jobs:
             git pull --rebase
             git push
           fi
+
+      - name: 건강 점검
+        if: steps.guard.outputs.action != 'skip'
+        run: python fetch_news.py --check data/news.json

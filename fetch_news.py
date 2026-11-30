@@ -16,6 +16,17 @@ v4 (2026-12-01) — '보안·안정성 보강 + 여신경보·지역·트렌드 
   · 네이버 검색 API용 개별 질의 분리('|' 제거) + 재무·우발채무·생활 화젯거리 키워드 보강
   · ECON_HINT 정책·규제 키워드 보강(실물·금융 입법이 정치로 제외되는 현상 방지)
   · 트렌드 전문지 4곳 SPECIAL 편입, GOSSIP_RE에서 SNS·인스타 제거, sections에 대구경북·트렌드 추가
+
+v5 (2026-12-01) — '오탐 줄이기: 묶기·여신경보·지역·트렌드 판정 정밀화'
+- 묶기(cluster): 날짜·시각 낱말(12월·1일·06시 등)과 그날 지나치게 흔한 낱말(AI 등)을
+  유사도 계산에서 빼서 서로 다른 기사가 한 사안으로 엉키는 현상을 줄임
+- credit_alerts: 사안 안 아무 기사 하나만 걸려도 경보가 되던 방식을 바꿔
+  '대표 제목'이 경보 낱말을 포함하거나 2개 이상 기사가 포함할 때만 경보로 판정.
+  칼럼·사설·기고, 연예·스포츠 주소, 무상증자·거래정지 해제 같은 호재·해소성 공시,
+  해외 증시·가상자산 상장폐지는 제외
+- 대구경북·트렌드: 네이버 질의 분류(k=지역/트렌드)만으로 붙던 표시를 없애고 제목 근거로만 판정.
+  대구·경북 시군 이름 보강, 사건·사고는 트렌드에서 제외
+- 매일신문 RSS 대체 주소 추가(영남일보·경북매일은 확인된 대체 주소가 없어 기존처럼 구글 site: 보충)
 """
 import base64
 import datetime as dt
@@ -99,7 +110,7 @@ RSS = [
     ("아이티조선", "IT", ["https://it.chosun.com/rss/news.xml"]),
     ("아이뉴스24", "IT", ["https://www.inews24.com/rss/news_all.xml"]),
     ("대한금융신문", "금융", ["https://www.kbanker.co.kr/rss/allArticle.xml"]),
-    ("매일신문", "대구경북", ["https://www.imaeil.com/rss/allNews"]),
+    ("매일신문", "대구경북", ["https://www.imaeil.com/rss/allNews", "https://www.imaeil.com/rss"]),
     ("영남일보", "대구경북", ["https://www.yeongnam.com/rss/allArticle.xml"]),
     ("경북일보", "대구경북", ["https://www.kyongbuk.co.kr/rss/allArticle.xml"]),
     ("대구신문", "대구경북", ["https://www.idaegu.co.kr/rss/allArticle.xml"]),
@@ -230,17 +241,50 @@ GOSSIP_RE = re.compile(r"열애|결혼|이혼|재혼|프러포즈|임신|출산|
                        r"파경|불화|화보|D라인|품절녀|품절남|웨딩")
 # 고위험 여신 조기경보(EWS) 낱말
 CREDIT_ALERT_RE = re.compile(
-    r"회생절차|기업회생|법정관리|워크아웃|부도|임금체불|폐업|신용등급 하향|등급 하향|신용등급 강등|등급 강등|"
+    r"회생절차|기업회생|회생계획|회생 ?신청|회생법원|법정관리|워크아웃|부도|임금체불|폐업|"
+    r"등급[^,…·]{0,6}(하향|강등)|등급 전망 ?(하향|부정적)|"
     r"감사의견 거절|감사의견 한정|자본잠식|상장폐지|거래정지|관리종목|기한이익상실|유동성 위기|"
-    r"PF ?부실|브릿지론|준공 후 미분양|연체율|부실채권|가동 중단|구조조정|희망퇴직|감원|"
+    r"PF ?부실|브릿지론|준공 후 미분양|연체율|부실채권|가동 중단|구조조정|희망퇴직|(?<!금)감원|"
     r"횡령|배임|분식회계|세무조사|과징금|중대재해|영업정지|매각 무산")
 # 일반 여신·거시 참고 낱말
 CREDIT_RE = re.compile(r"금리|대출|연체|부실|충당금|PF|미분양|경매|회생|법정관리|워크아웃|부도|"
                        r"체불|폐업|신용등급|강등|구조조정|감원|환율|관세|수출|코스피|"
                        r"반도체|철강|석유화학|이차전지|2차전지|조선|건설사|대구|경북|포항|구미")
-REG_RE = re.compile(r"대구|경북|경상북도|포항|구미|경산|안동|김천|영천|칠곡|달성군|수성구|TK신공항|대구경북")
-TREND_RE = re.compile(r"품절 ?대란|오픈런|팝업스토어|편의점 신상|매출 급증|소비 트렌드|"
-                      r"MZ|유행|챌린지|히트 ?상품|라이프스타일|신차 출시|사전계약")
+# 대구·경북 지명(동음이의어가 흔한 곳은 '군·시'까지 붙여서만 인정)
+REG_RE = re.compile(r"대구|경북|경상북도|포항|구미|경산|안동|김천|영천|칠곡|영덕|영주|문경|예천|"
+                    r"울진|울릉|청송|봉화|의성|군위|달서|달성군|수성구|동대구|서대구|엑스코|"
+                    r"경주시|경주에서|경주 APEC|황리단길|영양군|상주시|고령군|성주군|청도군|"
+                    r"(?<![A-Za-z])TK(?![A-Za-z])")
+TREND_RE = re.compile(r"품절 ?대란|오픈런|팝업 ?스토어|팝업|편의점 신상|소비 트렌드|트렌드|"
+                      r"MZ|유행|열풍|역주행|챌린지|히트 ?상품|라이프스타일|신차 출시|사전계약|"
+                      r"인증샷|핫플|굿즈|한정판|웨이팅|디저트|맛집|여행지|크리스마스|연말 ?모임|인기몰이|"
+                      r"캠페인|콜라보|광고|마케팅|홀리데이|시즌 한정")
+_TREND_BLOCK = ("금융", "사회", "기업", "IT·테크", "국제")
+
+
+def trend_outlet_ok(it):
+    """트렌드 전문지 RSS 기사라도 금융·사건·기업·IT·국제 낱말이 있으면 트렌드로 보지 않는다."""
+    if it.get("k") != "트렌드" or it.get("via") != "rss":
+        return False
+    t = it["t"]
+    if CREDIT_ALERT_RE.search(t) or INCIDENT_RE.search(t) or re.search(r"무죄|유죄|시세조종", t):
+        return False
+    return not any(rx.search(t) for s, rx in SEC_KW if s in _TREND_BLOCK)
+
+
+# 칼럼·사설·기고 (여신경보에서 제외)
+OPINION_RE = re.compile(r"[\[\(<][^\]\)>]{0,12}(칼럼|사설|기고|시론|논단|기자수첩|데스크|오피니언|"
+                        r"포럼|시평|광장|프리즘|분수대|만물상|여적|횡설수설)[^\]\)>]{0,8}[\]\)>]")
+OPINION_URL_RE = re.compile(r"/(opinion|column|editorial|oped|commentary)s?(/|$)", re.I)
+# 경보 낱말이 있어도 여신 위험이 아닌 '해소·호재·해외·코인' 유형
+CALERT_EXCL_RE = re.compile(r"무상증자|거래정지 ?해제|매매거래정지 ?해제|관리종목 ?(지정 )?해제|"
+                            r"회생절차 종결|상장폐지 ?(사유 )?해소|환급|"
+                            r"나스닥|뉴욕증권거래소|NYSE|해외거래소|코인|토큰|가상자산|위믹스|합병 종결|"
+                            r"상폐 ?기준|상장폐지 ?기준|기준 완화|숨통|안도|딛고|상장 도전|출간|\(없음\)")
+# 군소 매체 단독 보도는 이 '강한 신호'가 제목에 있을 때만 경보로 인정
+STRONG_ALERT_RE = re.compile(r"회생|법정관리|워크아웃|부도|자본잠식|감사의견|기한이익상실|임금체불|"
+                             r"영업정지|연체율|부실채권|신용등급|등급 하향|등급 강등|매각 무산|유동성 위기|"
+                             r"PF ?부실|브릿지론|분식회계|횡령|배임")
 EXCL_RE = re.compile(r"^\s*\[단독\]|\(단독\)|\[단독\]")
 
 
@@ -514,11 +558,16 @@ JOSA_RE = re.compile(r"(으로서|으로써|에서는|에게서|이라는|라는
                      r"처럼|보다|하고|이며|이고|은|는|이|가|을|를|에|의|도|로|과|와|만|서|란)$")
 
 
+DATE_TOK_RE = re.compile(r"\d{1,4}(년|월|일|시|분|초|주|주년|분기|차)?|\d+(\.\d+)?%?")
+
+
 def tokens(t):
     t = BRACKET_RE.sub("", t)
     toks = set()
     for w in TOKEN_RE.findall(t):
         w = w.strip(".")
+        if DATE_TOK_RE.fullmatch(w):   # 12월·1일·06시·2026년 같은 날짜 낱말은 묶기 근거에서 제외
+            continue
         if not re.fullmatch(r"[0-9.%→]+", w):
             w = JOSA_RE.sub("", w)
         if len(w) >= 2 and w not in STOP:
@@ -602,7 +651,12 @@ def cluster(items):
     for tk in toks:
         for w in tk:
             df[w] += 1
-    rare = frozenset(w for w, n in df.items()
+    # 그날 너무 흔한 낱말(예: AI·반도체·트럼프)은 사안을 가르지 못하므로 유사도 계산에서 뺀다
+    common_n = max(40, int(0.012 * len(items)))
+    common = {w for w, n in df.items() if n > common_n}
+    if common:
+        toks = [tk - common for tk in toks]
+    rare =frozenset(w for w, n in df.items()
                      if 2 <= n <= 8 and len(w) >= 3 and not re.search(r"[0-9]", w))
     for i, it in enumerate(items):
         tk, bg = toks[i], bigrams(it["t"])
@@ -690,7 +744,8 @@ def guess_section(it):
             return s
     if (re.search(r"/politic", path) or POLITICS_RE.search(t)) and not ECON_HINT.search(t):
         return "정치"
-    if it.get("k") == "트렌드" and not CREDIT_ALERT_RE.search(t):
+    # 트렌드 전문지 RSS 기사만 kind로 트렌드 처리(네이버 '트렌드' 질의 결과는 제목으로 판정)
+    if trend_outlet_ok(it):
         return "트렌드"
     if INCIDENT_RE.search(t) and not SEC_KW[3][1].search(t):
         return "사회"
@@ -702,7 +757,7 @@ def guess_section(it):
             return s
     if TREND_RE.search(t):
         return "트렌드"
-    if it.get("k") in ("대구경북", "지역") or REG_RE.search(t):
+    if REG_RE.search(t):   # 질의 분류(k=지역)가 아니라 제목의 지명으로만 판정
         return "대구경북"
     return "사회"
 
@@ -736,11 +791,29 @@ def score_issues(items, groups, now):
         sec = max(sec_votes, key=sec_votes.get)
 
         titles = " ".join(m["t"] for m in mem[:5])
-        calert = 1 if (sec not in ("스포츠", "연예") and CREDIT_ALERT_RE.search(titles)) else 0
-        reg = 1 if (sec == "대구경북" or any(m.get("k") in ("대구경북", "지역") for m in mem)
-                    or REG_RE.search(titles)) else 0
-        trend = 1 if (sec == "트렌드" or any(m.get("k") == "트렌드" for m in mem)
-                      or TREND_RE.search(titles)) else 0
+        rep = max(mem, key=lambda m: (tier(m["o"]), m["via"] != "gnews", not m.get("cut"),
+                                      bool(EXCL_RE.search(m["t"])), m["at"]))
+
+        def hits(rx):
+            """대표 제목이 걸리거나, 서로 다른 매체 2곳 이상 + 사안 기사 절반 이상의 제목이 걸려야 인정."""
+            if rx.search(rep["t"]):
+                return True
+            hit = [m for m in mem if rx.search(m["t"])]
+            return len({m["o"] for m in hit}) >= 2 and len(hit) >= 0.5 * len(mem)
+
+        rep_path = urllib.parse.urlparse(rep["u"]).path
+        calert = 0
+        if (sec not in ("스포츠", "연예") and hits(CREDIT_ALERT_RE)
+                and not OPINION_RE.search(rep["t"]) and not OPINION_URL_RE.search(rep_path)
+                and not SEC_URL[0][1].search(rep_path) and not SEC_URL[1][1].search(rep_path)
+                and not CALERT_EXCL_RE.search(rep["t"])
+                and (len(outlets) >= 2 or tier(rep["o"]) >= 0.7 or STRONG_ALERT_RE.search(rep["t"]))):
+            calert = 1
+        reg = 1 if hits(REG_RE) else 0
+        trend = 0
+        if sec not in ("정치", "국제") and not calert and not INCIDENT_RE.search(rep["t"]):
+            if hits(TREND_RE) or trend_outlet_ok(rep):
+                trend = 1
 
         credit = 3.5 if calert else (2.0 if CREDIT_RE.search(titles) else 0.0)
         gossip = 3.0 if (GOSSIP_RE.search(titles) and not calert and not trend) else 0.0
@@ -749,8 +822,6 @@ def score_issues(items, groups, now):
         if len(mem) == 1 and not hot_ranks and not excl and not calert and not trend:
             s -= 1.5
 
-        rep = max(mem, key=lambda m: (tier(m["o"]), m["via"] != "gnews", not m.get("cut"),
-                                      bool(EXCL_RE.search(m["t"])), m["at"]))
         issues.append({
             "c": gid, "s": round(s, 2), "n": len(outlets), "recent": recent,
             "first": ats[0], "last": ats[-1], "sec": sec,
@@ -1098,10 +1169,10 @@ def build_output(kept, issues, now, start, errors, health=None):
     sections = {}
     for sec in ("경제", "금융", "기업", "부동산", "사회", "국제", "IT·테크", "스포츠", "연예"):
         sections[sec] = [iss["c"] for iss in issues if iss["sec"] == sec][:15]
-    sections["대구경북"] = [iss["c"] for iss in issues
-                         if iss["sec"] != "정치" and (iss["sec"] == "대구경북" or iss.get("reg"))][:15]
+    # 대구경북: 제목에 지명이 있는 사안만(지역 정책·행정통합 같은 지역 정치도 포함)
+    sections["대구경북"] = [iss["c"] for iss in issues if iss.get("reg")][:15]
     sections["트렌드"] = [iss["c"] for iss in issues
-                        if iss["sec"] != "정치" and (iss["sec"] == "트렌드" or iss.get("trend"))][:15]
+                        if iss.get("trend")][:15]
 
     latest = [{"t": it["t"], "u": it["u"], "o": it["o"], "at": it["at"], "sec": it["sec"],
                "c": it["c"], "n": it["n"]}
@@ -1113,7 +1184,7 @@ def build_output(kept, issues, now, start, errors, health=None):
         it.pop("gu", None)
 
     return {
-        "v": 4,
+        "v": 5,
         "health": health or {},
         "generated": now.strftime("%Y-%m-%d %H:%M"),
         "window": f"{start:%m/%d %H:%M} ~ {now:%m/%d %H:%M}",

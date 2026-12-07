@@ -27,6 +27,14 @@ v5 (2026-12-01) — '오탐 줄이기: 묶기·여신경보·지역·트렌드 �
 - 대구경북·트렌드: 네이버 질의 분류(k=지역/트렌드)만으로 붙던 표시를 없애고 제목 근거로만 판정.
   대구·경북 시군 이름 보강, 사건·사고는 트렌드에서 제외
 - 매일신문 RSS 대체 주소 추가(영남일보·경북매일은 확인된 대체 주소가 없어 기존처럼 구글 site: 보충)
+
+v6 (2026-12-07) — '요약문·문화·먹거리·지역 보강'
+- og 필드: 언론사 RSS의 <description>·<pubDate>, 네이버 뉴스 검색 API의 description·pubDate를
+  {"title","desc","pt"}로 담는다. 기사 페이지에는 따로 접속하지 않는다(배포용 RSS·공식 API 값만).
+  사안(issues·section_issues·credit_alerts)의 대표 기사·more와, 헤드라인 작업에서 기사 페이지를
+  열 수 없는 매체(조선·중앙·동아·매경·연합·한겨레·MBC)의 items에만 붙여 용량 증가를 줄인다.
+- sections["문화"](국가유산·전시·공연·출판 등)·sections["먹거리"](한정판·디저트·내한 맛집 등) 추가
+- 대구경북 지역지 RSS 3곳(대경일보·경북도민일보·경북신문)과 지역 지표·주력 업종 네이버 질의 보강
 """
 import base64
 import datetime as dt
@@ -45,7 +53,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
 KST = dt.timezone(dt.timedelta(hours=9))
-UA = "Mozilla/5.0 (compatible; personal-news-digest/4.0)"
+UA = "Mozilla/5.0 (compatible; personal-news-digest/6.0)"
 TIMEOUT = 15
 OUT = os.environ.get("NEWS_OUT", "data/news.json")
 RESOLVE_MAX = 120          # 네이버로 원문 주소를 찾아볼 상위 이슈 수
@@ -116,6 +124,9 @@ RSS = [
     ("대구신문", "대구경북", ["https://www.idaegu.co.kr/rss/allArticle.xml"]),
     ("경북매일", "대구경북", ["https://www.kbmaeil.com/rss/allArticle.xml"]),
     ("대구일보", "대구경북", ["https://www.idaegu.com/rss/allArticle.xml"]),
+    ("대경일보", "대구경북", ["https://www.dkilbo.com/rss/allArticle.xml"]),
+    ("경북도민일보", "대구경북", ["https://www.hidomin.com/rss/allArticle.xml"]),
+    ("경북신문", "대구경북", ["https://www.kbsm.net/rss/allArticle.xml"]),
     ("더피알", "트렌드", ["https://www.the-pr.co.kr/rss/allArticle.xml"]),
     ("매드타임스", "트렌드", ["https://www.madtimes.org/rss/allArticle.xml"]),
     ("브랜드브리프", "트렌드", ["https://www.brandbrief.co.kr/rss/allArticle.xml"]),
@@ -199,10 +210,20 @@ NAVER_QUERIES = [
     ("지역", "대구 경제"), ("지역", "경북 경제"),
     ("지역", "대구 미분양"), ("지역", "대구 아파트"), ("지역", "대구 건설사"),
     ("지역", "대구경북 신공항"),
+    ("지역", "한은 대구경북본부"), ("지역", "한은 포항본부"), ("지역", "동북지방통계청"),
+    ("지역", "대구 경북 수출"), ("지역", "포항 2차전지"), ("지역", "구미 반도체"),
+    ("지역", "대구 섬유"), ("지역", "경북 건설사"),
+    # 문화·예술
+    ("문화", "국가유산 지정"), ("문화", "유네스코 등재"), ("문화", "전시 관람객"),
+    ("문화", "공연 매진"), ("문화", "베스트셀러 순위"), ("문화", "미술품 경매 낙찰"),
+    ("문화", "문학상 수상"), ("문화", "뮤지컬 흥행"),
     # 트렌드·화젯거리
     ("트렌드", "편의점 매출 급증"), ("트렌드", "품절 대란"), ("트렌드", "팝업스토어 방문객"),
     ("트렌드", "소비 트렌드 조사"), ("트렌드", "오픈런 인기"),
     ("트렌드", "국내 여행 인기"), ("트렌드", "신차 출시 사전계약"),
+    # 먹거리
+    ("트렌드", "한정판 완판"), ("트렌드", "한정 메뉴 품절"), ("트렌드", "디저트 열풍"),
+    ("트렌드", "내한 맛집 화제"), ("트렌드", "편의점 디저트 인기"), ("트렌드", "K푸드 열풍"),
     ("연예", "박스오피스 1위"), ("스포츠", "프로야구 프로축구 경기 결과"),
 ]
 
@@ -210,6 +231,9 @@ NAVER_ID = os.environ.get("NAVER_CLIENT_ID", "").strip()
 NAVER_SECRET = os.environ.get("NAVER_CLIENT_SECRET", "").strip()
 
 MAX_BYTES = 5 * 1024 * 1024   # 응답 하나당 5MB 상한
+OG_DESC_MAX = 160             # og.desc 최대 글자 수
+# 헤드라인 작업에서 기사 페이지를 열 수 없는 매체 → items에도 og를 붙인다
+OG_ITEM_OUTLETS = {"조선일보", "중앙일보", "동아일보", "매일경제", "연합뉴스", "한겨레", "MBC", "MBC 뉴스"}
 CTRL_RE = re.compile(r"[\x00-\x1f\x7f\u200b-\u200f\u2028-\u202e\u2060-\u2064\ufeff]")
 
 # ── 매체 등급(점수 가중치) ──
@@ -222,6 +246,7 @@ SPECIAL = {"지디넷코리아", "디지털데일리", "블로터", "테크M", "
            "스포츠조선", "스포츠서울", "스포츠동아", "스포츠경향", "일간스포츠", "OSEN",
            "스타뉴스", "스포츠투데이", "대한금융신문", "한국금융신문",
            "매일신문", "영남일보", "대구일보", "경북일보", "대구신문", "경북매일",
+           "대경일보", "경북도민일보", "경북신문",
            "더피알", "매드타임스", "브랜드브리프", "데일리팝"}
 
 # ── 거르기·점수 낱말 ──
@@ -260,6 +285,17 @@ TREND_RE = re.compile(r"품절 ?대란|오픈런|팝업 ?스토어|팝업|편의
                       r"인증샷|핫플|굿즈|한정판|웨이팅|디저트|맛집|여행지|크리스마스|연말 ?모임|인기몰이|"
                       r"캠페인|콜라보|광고|마케팅|홀리데이|시즌 한정")
 _TREND_BLOCK = ("금융", "사회", "기업", "IT·테크", "국제")
+# 문화·예술(순수예술·국가유산·출판). K팝·방송·영화 흥행은 연예라 제외
+CULTURE_RE = re.compile(r"유네스코|국가유산|문화유산|무형유산|기록유산|국보|보물 지정|사적 지정|문화재|"
+                        r"박물관|미술관|전시회|특별전|기획전|개인전|비엔날레|아트페어|미술품|경매 낙찰|"
+                        r"오페라|뮤지컬|클래식|오케스트라|교향악단|필하모닉|국악|연극|발레|무용|"
+                        r"출판|문학상|베스트셀러|소설가|시인|도서전|작가|공예|한지|전통문화")
+CULTURE_EXCL_RE = re.compile(r"아이돌|K팝|케이팝|컴백|앨범|시청률|박스오피스|관객 ?수|예능|드라마")
+# 먹거리 화제(트렌드 하위). 실적·수출 통계는 기업·경제라 제외
+FOOD_RE = re.compile(r"디저트|빵|베이커리|케이크|쿠키|도넛|푸딩|간식|과자|라면|도시락|떡|탕후루|"
+                     r"맛집|먹방|카페 신메뉴|한정 메뉴|시즌 메뉴|메뉴 품절|K푸드|케이푸드|음식|요리|"
+                     r"두쫀쿠|머랭|황치즈|편의점 (신상|디저트|도시락)")
+FOOD_EXCL_RE = re.compile(r"실적|영업이익|매출액|수출액|수출 실적|식중독|이물질|위생|리콜|회수|가격 인상")
 
 
 def trend_outlet_ok(it):
@@ -348,6 +384,24 @@ def clean(s):
     return safe_text(re.sub(r"\s+", " ", html.unescape(TAG_RE.sub("", s or ""))).strip())
 
 
+def og_desc(raw, title=""):
+    """RSS·네이버 요약문 정리: 태그 제거, 제목과 같거나 너무 짧으면 버림, 최대 OG_DESC_MAX자."""
+    d = safe_text(re.sub(r"\s+", " ", html.unescape(TAG_RE.sub("", html.unescape(raw or "")))).strip(),
+                  OG_DESC_MAX + 40)
+    if len(d) < 20 or d == title or d.startswith(title[:30] + " ") and len(d) <= len(title) + 5:
+        return ""
+    if len(d) > OG_DESC_MAX:
+        d = d[:OG_DESC_MAX].rstrip() + "…"
+    return d
+
+
+def og_of(it):
+    """수집 단계 값(rss·naver만)으로 og 객체를 만든다. 요약문이 없으면 None."""
+    if it.get("via") not in ("rss", "naver") or not it.get("d"):
+        return None
+    return {"title": it["t"], "desc": it["d"], "pt": it.get("at", "")}
+
+
 def strip_outlet_suffix(title, outlet):
     t = re.sub(r"\s+[-|]\s+[^-|]{1,25}$", "", title).strip()
     return t or title
@@ -379,6 +433,10 @@ def parse_rss(xml_bytes, outlet, kind, via, hot=None):
             "at": pub.strftime("%Y-%m-%d %H:%M") if pub else "",
             "via": via,
         }
+        if via == "rss":   # 구글뉴스 RSS의 description은 다른 기사 목록이라 쓰지 않는다
+            desc = og_desc(it.findtext("description"), title)
+            if desc:
+                row["d"] = desc
         if hot:
             row["hot"] = hot
             row["hr"] = rank + 1
@@ -441,6 +499,7 @@ DOMAIN_OUTLET.update({
     "newsen.com": "뉴스엔", "tenasia.co.kr": "텐아시아", "spotvnews.com": "스포티비뉴스",
     "joynews24.com": "조이뉴스24", "businesspost.co.kr": "비즈니스포스트", "blockmedia.co.kr": "블록미디어",
     "dt.co.kr": "디지털타임스", "bizwatch.co.kr": "비즈워치",
+    "dkilbo.com": "대경일보", "hidomin.com": "경북도민일보", "kbsm.net": "경북신문",
 })
 OUTLET_DOMAINS = defaultdict(set)
 for _d, _o in DOMAIN_OUTLET.items():
@@ -475,8 +534,12 @@ def naver_search(q, display=50):
         t = clean(it.get("title"))
         if t and u:
             u = strip_tracking(u)
-            out.append({"t": t, "u": u, "o": outlet_from_url(u),
-                        "at": pub.strftime("%Y-%m-%d %H:%M") if pub else "", "via": "naver"})
+            row = {"t": t, "u": u, "o": outlet_from_url(u),
+                   "at": pub.strftime("%Y-%m-%d %H:%M") if pub else "", "via": "naver"}
+            desc = og_desc(it.get("description"), t)
+            if desc:
+                row["d"] = desc
+            out.append(row)
     return out
 
 
@@ -537,6 +600,9 @@ def dedup(items):
                 prev["hot"], prev["hr"] = it["hot"], it["hr"]
             if prev["o"] in ("", "네이버뉴스") and it["o"]:
                 prev["o"] = it["o"]
+            if not prev.get("d") and it.get("d") and it["via"] in ("rss", "naver") \
+                    and prev["via"] in ("rss", "naver"):
+                prev["d"] = it["d"]
             continue
         it = dict(it)
         if is_cut(it["t"]):
@@ -814,6 +880,16 @@ def score_issues(items, groups, now):
         if sec not in ("정치", "국제") and not calert and not INCIDENT_RE.search(rep["t"]):
             if hits(TREND_RE) or trend_outlet_ok(rep):
                 trend = 1
+        cult = 0
+        if (sec not in ("정치", "스포츠") and not calert and not INCIDENT_RE.search(rep["t"])
+                and hits(CULTURE_RE) and not CULTURE_EXCL_RE.search(rep["t"])
+                and not OPINION_RE.search(rep["t"]) and not OPINION_URL_RE.search(rep_path)):
+            cult = 1
+        food = 0
+        if (sec not in ("정치", "국제", "스포츠") and not calert and not INCIDENT_RE.search(rep["t"])
+                and hits(FOOD_RE) and not FOOD_EXCL_RE.search(rep["t"])
+                and not OPINION_RE.search(rep["t"])):
+            food = 1
 
         credit = 3.5 if calert else (2.0 if CREDIT_RE.search(titles) else 0.0)
         gossip = 3.0 if (GOSSIP_RE.search(titles) and not calert and not trend) else 0.0
@@ -832,8 +908,12 @@ def score_issues(items, groups, now):
             **({"calert": 1} if calert else {}),
             **({"reg": 1} if reg else {}),
             **({"trend": 1} if trend else {}),
+            **({"cult": 1} if cult else {}),
+            **({"food": 1} if food else {}),
+            **({"og": og_of(rep)} if og_of(rep) else {}),
             "outlets": sorted(outlets, key=lambda o: -outlets[o])[:12],
-            "more": [{"t": m["t"], "u": m["u"], "o": m["o"], "at": m["at"]}
+            "more": [{"t": m["t"], "u": m["u"], "o": m["o"], "at": m["at"],
+                      **({"og": og_of(m)} if og_of(m) else {})}
                      for m in sorted(mem, key=lambda m: (tier(m["o"]), m["via"] != "gnews", m["at"]),
                                      reverse=True)
                      if m is not rep][:4],
@@ -863,6 +943,8 @@ def resolve_with_naver(issues, kept, limit):
             if title_key(r["t"])[:12] == want and (r["o"] == iss["o"] or not iss["o"]):
                 old_u = iss["u"]
                 iss["u"], iss["g"] = r["u"], 0
+                if r.get("d"):
+                    iss["og"] = {"title": r["t"], "desc": r["d"], "pt": r.get("at", "")}
                 replaced[old_u] = r["u"]
                 with LOCK:
                     NAVER_STAT["resolve_ok"] += 1
@@ -1173,6 +1255,8 @@ def build_output(kept, issues, now, start, errors, health=None):
     sections["대구경북"] = [iss["c"] for iss in issues if iss.get("reg")][:15]
     sections["트렌드"] = [iss["c"] for iss in issues
                         if iss.get("trend")][:15]
+    sections["문화"] = [iss["c"] for iss in issues if iss.get("cult")][:15]
+    sections["먹거리"] = [iss["c"] for iss in issues if iss.get("food")][:15]
 
     latest = [{"t": it["t"], "u": it["u"], "o": it["o"], "at": it["at"], "sec": it["sec"],
                "c": it["c"], "n": it["n"]}
@@ -1182,9 +1266,13 @@ def build_output(kept, issues, now, start, errors, health=None):
     keep_c = {c for v in sections.values() for c in v} | top_c
     for it in kept:
         it.pop("gu", None)
+        og = og_of(it) if it["o"] in OG_ITEM_OUTLETS else None
+        it.pop("d", None)
+        if og:
+            it["og"] = og
 
     return {
-        "v": 5,
+        "v": 6,
         "health": health or {},
         "generated": now.strftime("%Y-%m-%d %H:%M"),
         "window": f"{start:%m/%d %H:%M} ~ {now:%m/%d %H:%M}",

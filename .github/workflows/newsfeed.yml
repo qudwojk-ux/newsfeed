@@ -2,8 +2,9 @@ name: news
 
 on:
   schedule:
-    - cron: "40 21 * * *"   # 06:40 KST
-    - cron: "5 22 * * *"    # 07:05 KST (06:40 실패·지연 시 예비 실행)
+    - cron: "10 21 * * *"   # 06:10 KST (기본 실행 — GitHub 예약 지연에 대비해 앞당김)
+    - cron: "40 21 * * *"   # 06:40 KST (예비 1)
+    - cron: "5 22 * * *"    # 07:05 KST (예비 2)
   workflow_dispatch:
 
 permissions:
@@ -27,7 +28,8 @@ jobs:
       - name: 예비 실행 여부 확인
         id: guard
         run: |
-          if [ "${{ github.event.schedule }}" = "5 22 * * *" ] && [ -f data/news.json ]; then
+          # 예비 실행(06:40·07:05)은 90분 안에 만든 정상 결과가 이미 있으면 건너뛴다
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "${{ github.event.schedule }}" != "10 21 * * *" ] && [ -f data/news.json ]; then
             action=$(python -c '
           import json, datetime as dt
           KST = dt.timezone(dt.timedelta(hours=9))
